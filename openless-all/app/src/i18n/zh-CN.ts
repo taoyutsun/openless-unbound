@@ -711,6 +711,7 @@ export const zhCN = {
       asrMissingTextField: 'ASR 响应缺少 text 字段。',
       apiKeyMissing: 'API Key 为空。',
       endpointMissing: 'Endpoint 为空。',
+      unsupportedAsrModel: '请从语音模型列表中选择支持文件转写的模型。',
       requestTimeout: '请求超时，请稍后重试。',
     },
     shortcuts: {

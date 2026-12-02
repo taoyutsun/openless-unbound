@@ -715,6 +715,7 @@ export const ko: typeof zhCN = {
       asrMissingTextField: 'ASR 응답에 text 필드가 없습니다.',
       apiKeyMissing: 'API Key 가 비어 있습니다.',
       endpointMissing: 'Endpoint 가 비어 있습니다.',
+      unsupportedAsrModel: '음성 모델 목록에서 파일 전사를 지원하는 모델을 선택하세요.',
       requestTimeout: '요청 시간이 초과되었습니다. 잠시 후 다시 시도하세요.',
     },
     shortcuts: {

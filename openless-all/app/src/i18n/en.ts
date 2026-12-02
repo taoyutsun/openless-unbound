@@ -713,6 +713,7 @@ export const en: typeof zhCN = {
       asrMissingTextField: 'ASR response is missing the text field.',
       apiKeyMissing: 'API Key is empty.',
       endpointMissing: 'Endpoint is empty.',
+      unsupportedAsrModel: 'Choose a file transcription model from the speech model list.',
       requestTimeout: 'Request timed out. Try again later.',
     },
     shortcuts: {

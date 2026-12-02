@@ -48,6 +48,12 @@ This fork keeps that foundation and focuses on practical constraints we ran into
 | App identity | `OpenLess` | `OpenLess Unbound`, with a separate data directory |
 | Update path | Official upstream | Independent fork, with upstream attribution preserved |
 
+## v1.3.18-3: OpenAI speech transcription compatibility
+
+Choose OpenAI Whisper (compatible) in Services → ASR and use either `gpt-transcribe` or `whisper-1`. Connection validation and dictation share the same model-specific request format. Groq Whisper and GPT-6 polishing settings are unchanged.
+
+OpenAI 4o transcription models also use JSON. The diarization model uses automatic chunking and dictation inserts plain text. Model discovery on the official OpenAI and Groq endpoints lists only file transcription models; OpenRouter uses its dedicated speech-to-text catalog.
+
 ## v1.3.18-2: OpenAI GPT-6 polishing compatibility
 
 In **Settings → Services → LLM (polishing)**, choose **OpenAI**, use your OpenAI API key with `https://api.openai.com/v1`, and enter `gpt-6-luna`. This version omits the fixed temperature for OpenAI GPT-6 requests, fixing the HTTP 400 that could affect validation and polishing, including streaming.

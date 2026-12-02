@@ -28,6 +28,98 @@ pub enum AsrRequestFormat {
     OpenRouterJson,
 }
 
+const OPENAI_FILE_MODELS: &[&str] = &[
+    "gpt-transcribe",
+    "whisper-1",
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-mini-transcribe-2025-12-15",
+    "gpt-4o-transcribe-diarize",
+];
+const GROQ_FILE_MODELS: &[&str] = &["whisper-large-v3", "whisper-large-v3-turbo"];
+
+pub(crate) fn endpoint_is(base_url: &str, host: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .is_some_and(|url| url.host_str() == Some(host))
+}
+
+pub(crate) fn known_asr_models(provider: &str, base_url: &str) -> Option<&'static [&'static str]> {
+    match provider {
+        "whisper" if endpoint_is(base_url, "api.openai.com") => Some(OPENAI_FILE_MODELS),
+        "groq" if endpoint_is(base_url, "api.groq.com") => Some(GROQ_FILE_MODELS),
+        _ => None,
+    }
+}
+
+/// Only native Whisper-family models use segment metadata for hallucination filtering.
+pub(crate) fn whisper_supports_verbose_json(provider_id: &str, model: &str) -> bool {
+    provider_id == "groq" || (provider_id == "whisper" && !uses_plain_json(model))
+}
+
+fn uses_plain_json(model: &str) -> bool {
+    OPENAI_FILE_MODELS
+        .iter()
+        .any(|name| *name != "whisper-1" && model.trim().eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn whisper_request_format(provider_id: &str) -> AsrRequestFormat {
+    if provider_id == "openrouter" {
+        AsrRequestFormat::OpenRouterJson
+    } else {
+        AsrRequestFormat::Multipart
+    }
+}
+
+/// Share the wire format between the connection probe and actual dictation.
+pub(crate) fn transcription_request(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    model: &str,
+    wav: Vec<u8>,
+    prompt: Option<&str>,
+    verbose_json: bool,
+    request_format: AsrRequestFormat,
+) -> Result<reqwest::RequestBuilder> {
+    let req = client.post(url).bearer_auth(api_key);
+    if request_format == AsrRequestFormat::OpenRouterJson {
+        return Ok(req.json(&serde_json::json!({
+            "model": model,
+            "input_audio": {
+                "data": base64::engine::general_purpose::STANDARD.encode(wav),
+                "format": "wav",
+            },
+        })));
+    }
+
+    let wav_part = reqwest::multipart::Part::bytes(wav)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .context("set MIME type")?;
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", wav_part)
+        .text("model", model.to_owned());
+    let diarize = model
+        .trim()
+        .eq_ignore_ascii_case("gpt-4o-transcribe-diarize");
+    if uses_plain_json(model) {
+        // GPT transcription models return text in JSON, not Whisper metadata.
+        form = form.text("response_format", "json");
+    } else if verbose_json {
+        form = form
+            .text("response_format", "verbose_json")
+            .text("temperature", "0");
+    }
+    if diarize {
+        // Required for recordings longer than 30 seconds. This mode omits prompt.
+        form = form.text("chunking_strategy", "auto");
+    } else if let Some(prompt) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        form = form.text("prompt", prompt.to_owned());
+    }
+    Ok(req.multipart(form))
+}
+
 pub struct WhisperBatchASR {
     api_key: String,
     base_url: String,
@@ -126,72 +218,28 @@ impl WhisperBatchASR {
             .chunks_exact(2)
             .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
             .collect();
+        if endpoint_is(&self.base_url, "api.openai.com")
+            && !OPENAI_FILE_MODELS.contains(&self.model.as_str())
+        {
+            anyhow::bail!("This OpenAI model is not supported for file transcription. Choose a model from the ASR list.");
+        }
         let wav = encode_wav_16k_mono(&samples);
         let url = transcription_url(&self.base_url)?;
 
-        if self.request_format == AsrRequestFormat::OpenRouterJson {
-            let body = serde_json::json!({
-                "model": self.model.clone(),
-                "input_audio": {
-                    "data": base64::engine::general_purpose::STANDARD.encode(&wav),
-                    "format": "wav",
-                },
-            });
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .json(&body)
-                .send()
-                .await
-                .context("Whisper HTTP request failed")?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!("Whisper API error {}: {}", status, body);
-            }
-
-            let json: serde_json::Value = resp.json().await.context("parse Whisper response")?;
-            return Ok(json["text"].as_str().unwrap_or("").trim().to_string());
-        }
-
-        let wav_part = reqwest::multipart::Part::bytes(wav)
-            .file_name("audio.wav")
-            .mime_str("audio/wav")
-            .context("set MIME type")?;
-        let mut form = reqwest::multipart::Form::new()
-            .part("file", wav_part)
-            .text("model", self.model.clone());
-
-        // verbose_json 対応プロバイダ（OpenAI / Groq）のときだけ、セグメント
-        // メタデータ付きの応答を要求し、temperature も 0 に固定する。非対応
-        // プロバイダ（SiliconFlow の SenseVoice / TeleSpeech 等）には送らず
-        // 従来どおりの応答にして、未知パラメータでの 4xx を避ける。
-        if self.verbose_json {
-            form = form
-                .text("response_format", "verbose_json")
-                .text("temperature", "0");
-        }
-
-        // `prompt` は空文字を送らない：OpenAI 互換実装によっては空文字でエラーに
-        // なるリスクがある（Groq は許容するが防御的にスキップ）。`trim()` で
-        // 空白のみのケースも除外。
-        if let Some(prompt) = self.prompt.as_ref() {
-            let trimmed = prompt.trim();
-            if !trimmed.is_empty() {
-                form = form.text("prompt", trimmed.to_string());
-            }
-        }
-
         let client = reqwest::Client::new();
-        let resp = client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .multipart(form)
-            .send()
-            .await
-            .context("Whisper HTTP request failed")?;
+        let resp = transcription_request(
+            &client,
+            &url,
+            &self.api_key,
+            &self.model,
+            wav,
+            self.prompt.as_deref(),
+            self.verbose_json,
+            self.request_format,
+        )?
+        .send()
+        .await
+        .context("Whisper HTTP request failed")?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -823,6 +871,98 @@ mod tests {
 
         assert_eq!(transcript.text, "openrouter ok");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn native_asr_lists_exclude_text_to_speech_chat_and_live_models() {
+        let openai = known_asr_models("whisper", "https://api.openai.com/v1").unwrap();
+        assert!(openai.contains(&"gpt-transcribe"));
+        assert!(!openai.contains(&"gpt-live-transcribe"));
+        assert!(!openai.contains(&"gpt-6-luna"));
+        assert!(!openai.contains(&"gpt-4o-mini-tts"));
+        assert!(!known_asr_models("whisper", "https://api.openai.com.example.org/v1").is_some());
+        let groq = known_asr_models("groq", "https://api.groq.com/openai/v1").unwrap();
+        assert_eq!(groq.len(), 2);
+        assert!(groq
+            .iter()
+            .all(|model| whisper_supports_verbose_json("groq", model)));
+    }
+
+    #[tokio::test]
+    async fn openai_validation_and_dictation_use_the_same_model_specific_format() {
+        for &model in OPENAI_FILE_MODELS {
+            let expected_format = if model == "whisper-1" {
+                "verbose_json"
+            } else {
+                "json"
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                for is_recording in [false, true] {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "ASR did not send a request");
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(err) => panic!("accept ASR test request failed: {err}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let request = read_http_request(&mut stream);
+                    let request = String::from_utf8_lossy(&request);
+                    assert!(request.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
+                    assert!(request.contains("filename=\"audio.wav\""));
+                    assert!(request.contains("RIFF"));
+                    assert!(request.contains(&format!("name=\"model\"\r\n\r\n{model}\r\n")));
+                    assert!(request.contains(&format!(
+                        "name=\"response_format\"\r\n\r\n{expected_format}\r\n"
+                    )));
+                    assert_eq!(
+                        request.contains("name=\"temperature\"\r\n\r\n0\r\n"),
+                        model == "whisper-1"
+                    );
+                    let diarize = model == "gpt-4o-transcribe-diarize";
+                    assert_eq!(
+                        request.contains("name=\"prompt\"\r\n\r\nSample term\r\n"),
+                        is_recording && !diarize
+                    );
+                    assert_eq!(
+                        request.contains("name=\"chunking_strategy\"\r\n\r\nauto\r\n"),
+                        diarize
+                    );
+                    let response = if model == "whisper-1" && is_recording {
+                        r#"{"text":"raw","segments":[{"text":"recorded"}]}"#
+                    } else if is_recording {
+                        r#"{"text":"recorded"}"#
+                    } else {
+                        r#"{"text":""}"#
+                    };
+                    write_json_response(&mut stream, response);
+                }
+            });
+            crate::commands::test_validate_asr(&base_url, "whisper", model)
+                .await
+                .unwrap();
+            let asr = WhisperBatchASR::new(
+                "key".to_string(),
+                base_url,
+                model.to_owned(),
+                Some("Sample term".into()),
+                None,
+                whisper_supports_verbose_json("whisper", model),
+            );
+            asr.consume_pcm_chunk(&[1; 32_000]);
+            assert_eq!(asr.transcribe().await.unwrap().text, "recorded");
+            server.join().unwrap();
+        }
     }
 
     fn start_whisper_test_server(texts: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {

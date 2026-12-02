@@ -833,10 +833,10 @@ pub(super) async fn begin_session(inner: &Arc<Inner>) -> Result<(), String> {
             WhisperBatchASR::new(
                 api_key,
                 base_url,
-                model,
+                model.clone(),
                 whisper_prompt,
                 batch_asr_chunk_limit_ms(&active_asr),
-                whisper_supports_verbose_json(&active_asr),
+                whisper_supports_verbose_json(&active_asr, &model),
             )
             .with_request_format(whisper_request_format(&active_asr)),
         );

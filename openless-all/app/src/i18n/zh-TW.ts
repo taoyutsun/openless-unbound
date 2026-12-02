@@ -713,6 +713,7 @@ export const zhTW: typeof zhCN = {
       asrMissingTextField: 'ASR 響應缺少 text 字段。',
       apiKeyMissing: 'API Key 爲空。',
       endpointMissing: 'Endpoint 爲空。',
+      unsupportedAsrModel: '請從語音模型清單選擇支援檔案轉寫的模型。',
       requestTimeout: '請求超時，請稍後重試。',
     },
     shortcuts: {

@@ -48,6 +48,12 @@ OpenLess Unbound 是基於 [OpenLess](https://github.com/Open-Less/openless) 的
 | App 身分 | `OpenLess` | `OpenLess Unbound`，獨立資料目錄 |
 | 更新路線 | 官方上游 | fork 獨立維護，保留上游歸屬 |
 
+## v1.3.18-3：OpenAI 語音轉寫相容性
+
+在「服務 → ASR 語音（轉寫）」選擇「OpenAI Whisper（相容）」，可使用 `gpt-transcribe` 或 `whisper-1`。新版依模型選擇回傳格式，連線驗證與實際聽寫共用請求格式；Groq Whisper 和 GPT-6 潤色設定不變。
+
+OpenAI 的 4o 轉寫系列也使用相容的 JSON 請求；說話者辨識版會自動切段，但聽寫只貼上文字。OpenAI 與 Groq 官方端點的「拉取模型」只列檔案轉寫模型；OpenRouter 改讀專用的語音模型清單。
+
 ## v1.3.18-2：OpenAI GPT-6 潤色相容性
 
 在「設定 → 服務 → LLM 模型（潤色）」選 **OpenAI**，使用 OpenAI API 金鑰、`https://api.openai.com/v1` 和 `gpt-6-luna`。本版不再對 OpenAI GPT-6 請求加入固定的 temperature，修正按「驗證」或執行潤色時可能出現的 HTTP 400，也適用於串流。

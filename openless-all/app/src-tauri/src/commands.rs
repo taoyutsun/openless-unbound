@@ -970,9 +970,12 @@ pub async fn list_provider_models(kind: String) -> Result<ProviderModelsResult, 
         });
     }
     let config = read_openai_provider_config(&kind)?;
-    fetch_provider_models(&config)
-        .await
-        .map(|models| ProviderModelsResult { models })
+    let models = if kind == "asr" {
+        fetch_asr_models(&config, &CredentialsVault::get_active_asr()).await?
+    } else {
+        fetch_provider_models(&config).await?
+    };
+    Ok(ProviderModelsResult { models })
 }
 
 fn codex_oauth_models() -> Vec<String> {
@@ -1203,7 +1206,12 @@ async fn validate_asr_provider() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "asrModelMissing".to_string())?;
-    validate_asr_transcription(&config, model.trim()).await
+    if crate::asr::whisper::known_asr_models(&active_asr, &config.base_url)
+        .is_some_and(|models| !models.contains(&model.trim()))
+    {
+        return Err("providerUnsupportedAsrModel".into());
+    }
+    validate_asr_transcription(&config, &active_asr, model.trim()).await
 }
 
 async fn validate_bailian_asr_provider() -> Result<(), String> {
@@ -1274,7 +1282,14 @@ fn active_sherpa_asr_is_supported(provider: &str) -> bool {
     }
 }
 
-async fn validate_asr_transcription(config: &ProviderConfig, model: &str) -> Result<(), String> {
+async fn validate_asr_transcription(
+    config: &ProviderConfig,
+    provider: &str,
+    model: &str,
+) -> Result<(), String> {
+    use crate::asr::whisper::{
+        transcription_request, whisper_request_format, whisper_supports_verbose_json,
+    };
     const MAX_ASR_VALIDATE_BODY_BYTES: usize = 1024 * 1024;
     const MAX_ATTEMPTS: u32 = 6;
     let url = asr_transcriptions_url(&config.base_url)?;
@@ -1287,20 +1302,18 @@ async fn validate_asr_transcription(config: &ProviderConfig, model: &str) -> Res
     let mut attempt: u32 = 0;
     let response = loop {
         attempt += 1;
-        let wav_part = reqwest::multipart::Part::bytes(wav.clone())
-            .file_name("openless-asr-check.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| format!("请求体构建失败: {e}"))?;
-        let form = reqwest::multipart::Form::new()
-            .part("file", wav_part)
-            .text("model", model.to_string());
-        match client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .multipart(form)
-            .send()
-            .await
-        {
+        let request = transcription_request(
+            &client,
+            &url,
+            &config.api_key,
+            model,
+            wav.clone(),
+            None,
+            whisper_supports_verbose_json(provider, model),
+            whisper_request_format(provider),
+        )
+        .map_err(|_| "providerRequestBuildFailed".to_string())?;
+        match request.send().await {
             Ok(resp) => break resp,
             Err(e) if e.is_timeout() => return Err("providerRequestTimeout".to_string()),
             Err(e) if (e.is_connect() || e.is_request()) && attempt < MAX_ATTEMPTS => {
@@ -1331,10 +1344,28 @@ async fn validate_asr_transcription(config: &ProviderConfig, model: &str) -> Res
         body.extend_from_slice(&chunk);
     }
     let json: Value = serde_json::from_slice(&body).map_err(|_| "asrInvalidJson".to_string())?;
-    if !json.is_object() || json.get("text").is_none() {
+    if json.get("text").and_then(Value::as_str).is_none() {
         return Err("asrMissingTextField".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn test_validate_asr(
+    base_url: &str,
+    provider: &str,
+    model: &str,
+) -> Result<(), String> {
+    validate_asr_transcription(
+        &ProviderConfig {
+            base_url: base_url.to_owned(),
+            api_key: "key".into(),
+            extra_headers: HashMap::new(),
+        },
+        provider,
+        model,
+    )
+    .await
 }
 
 fn asr_transcriptions_url(base_url: &str) -> Result<String, String> {
@@ -1386,14 +1417,36 @@ fn encode_wav_16k_mono_silence(duration_ms: u32) -> Vec<u8> {
     wav
 }
 
+async fn fetch_asr_models(config: &ProviderConfig, provider: &str) -> Result<Vec<String>, String> {
+    use crate::asr::whisper::{endpoint_is, known_asr_models};
+    if provider == "openrouter" && endpoint_is(&config.base_url, "openrouter.ai") {
+        let url = format!("{}/models", asr_transcriptions_url(&config.base_url)?);
+        return fetch_provider_models_at(config, &url).await;
+    }
+    let mut models = fetch_provider_models(config).await?;
+    if let Some(allowed) = known_asr_models(provider, &config.base_url) {
+        models.retain(|model| allowed.contains(&model.as_str()));
+        if models.is_empty() {
+            return Err("providerUnsupportedAsrModel".into());
+        }
+    }
+    Ok(models)
+}
+
 async fn fetch_provider_models(config: &ProviderConfig) -> Result<Vec<String>, String> {
-    let url = models_url(&config.base_url);
+    fetch_provider_models_at(config, &models_url(&config.base_url)).await
+}
+
+async fn fetch_provider_models_at(
+    config: &ProviderConfig,
+    url: &str,
+) -> Result<Vec<String>, String> {
     let is_gemini = is_gemini_base_url(&config.base_url);
     log::info!("[provider-check] GET {url} (gemini={is_gemini})");
     let client = http_client_builder(&config.base_url, 15)
         .build()
         .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
-    let mut request = client.get(&url);
+    let mut request = client.get(url);
     if !config.api_key.trim().is_empty() {
         // 谷歌原生 generativelanguage.googleapis.com 不识别 Bearer Authorization,
         // 必须用 x-goog-api-key 头。其它 OpenAI 兼容 provider 仍走 Bearer。

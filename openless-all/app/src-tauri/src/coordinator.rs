@@ -20,7 +20,9 @@ use uuid::Uuid;
 use crate::asr::local::{
     foundry, sherpa, FoundryLocalRuntime, FoundryLocalWhisperAsr, SherpaOnnxAsr, SherpaOnnxRuntime,
 };
-use crate::asr::whisper::AsrRequestFormat;
+use crate::asr::whisper::{
+    whisper_request_format, whisper_supports_verbose_json, AsrRequestFormat,
+};
 use crate::asr::{
     BailianCredentials, BailianRealtimeASR, DictionaryHotword, RawTranscript,
     VolcengineCredentials, VolcengineStreamingASR, WhisperBatchASR,
@@ -1201,10 +1203,10 @@ impl Coordinator {
             let whisper = WhisperBatchASR::new(
                 api_key,
                 base_url,
-                model,
+                model.clone(),
                 whisper_prompt,
                 qa_batch_asr_chunk_limit_ms(&active_asr),
-                whisper_supports_verbose_json(&active_asr),
+                whisper_supports_verbose_json(&active_asr, &model),
             )
             .with_request_format(whisper_request_format(&active_asr));
             crate::recorder::AudioConsumer::consume_pcm_chunk(&whisper, &pcm);
@@ -2743,27 +2745,6 @@ fn is_whisper_compatible_provider(id: &str) -> bool {
     )
 }
 
-/// 该 provider 的 `/audio/transcriptions` 是否支持 `response_format=verbose_json`
-/// 并返回带 `no_speech_prob` / `avg_logprob` / `compression_ratio` 的 segments，
-/// 用于幻听过滤。
-///
-/// - `whisper`（OpenAI）/ `groq`：原生 Whisper，完整支持，过滤有效。
-/// - `siliconflow`：模型是 SenseVoice / TeleSpeech，文档无 `response_format`，
-///   发送 verbose_json 可能被拒，**保持关闭**走旧的 `json`。
-/// - `zhipu`（GLM-ASR）：虽接受 verbose_json，但不产出上述指标，过滤是空转；
-///   为最小化行为变更，这里也**保持关闭**，仅对确证有收益的 whisper/groq 开启。
-fn whisper_supports_verbose_json(provider_id: &str) -> bool {
-    matches!(provider_id, "whisper" | "groq")
-}
-
-fn whisper_request_format(provider_id: &str) -> AsrRequestFormat {
-    if provider_id == "openrouter" {
-        AsrRequestFormat::OpenRouterJson
-    } else {
-        AsrRequestFormat::Multipart
-    }
-}
-
 fn is_bailian_provider(id: &str) -> bool {
     id == crate::asr::bailian::PROVIDER_ID
 }
@@ -3450,10 +3431,10 @@ async fn begin_qa_session(inner: &Arc<Inner>) -> Result<(), String> {
             WhisperBatchASR::new(
                 api_key,
                 base_url,
-                model,
+                model.clone(),
                 whisper_prompt,
                 qa_batch_asr_chunk_limit_ms(&active_asr),
-                whisper_supports_verbose_json(&active_asr),
+                whisper_supports_verbose_json(&active_asr, &model),
             )
             .with_request_format(whisper_request_format(&active_asr)),
         );
@@ -4273,12 +4254,13 @@ mod tests {
     #[test]
     fn verbose_json_enabled_only_for_whisper_family() {
         // verbose_json + 幻听过滤只对返回完整 Whisper 指标的 provider 开启。
-        assert!(whisper_supports_verbose_json("whisper"));
-        assert!(whisper_supports_verbose_json("groq"));
+        assert!(whisper_supports_verbose_json("whisper", "whisper-1"));
+        assert!(!whisper_supports_verbose_json("whisper", "gpt-transcribe"));
+        assert!(whisper_supports_verbose_json("groq", "whisper-1"));
         // SiliconFlow(SenseVoice/TeleSpeech) / Zhipu(GLM-ASR) 保持旧的 json 行为。
-        assert!(!whisper_supports_verbose_json("siliconflow"));
-        assert!(!whisper_supports_verbose_json("zhipu"));
-        assert!(!whisper_supports_verbose_json("openrouter"));
+        assert!(!whisper_supports_verbose_json("siliconflow", "whisper-1"));
+        assert!(!whisper_supports_verbose_json("zhipu", "whisper-1"));
+        assert!(!whisper_supports_verbose_json("openrouter", "whisper-1"));
     }
 
     #[test]

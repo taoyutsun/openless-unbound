@@ -587,6 +587,7 @@ function providerErrorMessage(error: unknown, t: ReturnType<typeof useTranslatio
   if (message === 'asrMissingTextField') return t('settings.providers.asrMissingTextField');
   if (message === 'providerNetworkError') return t('common.networkError');
   if (message === 'providerReadResponseFailed' || message === 'providerClientInitFailed') return t('common.operationFailed');
+  if (message === 'providerUnsupportedAsrModel') return t('settings.providers.unsupportedAsrModel');
   if (message === 'providerRequestTimeout') return t('settings.providers.requestTimeout');
   if (message.includes('API Key')) return t('settings.providers.apiKeyMissing');
   if (message.includes('Endpoint')) return t('settings.providers.endpointMissing');

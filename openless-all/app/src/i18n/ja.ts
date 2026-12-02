@@ -715,6 +715,7 @@ export const ja: typeof zhCN = {
       asrMissingTextField: 'ASR の応答に text フィールドがありません。',
       apiKeyMissing: 'API Key が空です。',
       endpointMissing: 'Endpoint が空です。',
+      unsupportedAsrModel: '音声モデル一覧からファイル文字起こし対応モデルを選択してください。',
       requestTimeout: 'リクエストがタイムアウトしました。後で再試行してください。',
     },
     shortcuts: {
