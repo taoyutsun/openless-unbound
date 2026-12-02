@@ -591,9 +591,15 @@ impl OpenAICompatibleLLMProvider {
         let mut body = json!({
             "model": self.config.model,
             "stream": stream,
-            "temperature": self.config.temperature,
             "messages": messages,
         });
+        // GPT-6 Chat Completions may reject custom sampling with reasoning enabled.
+        // Omitting temperature uses the provider default in both validation and real requests.
+        if self.config.provider_id.trim() != "openai"
+            || !is_openai_gpt6(&normalize_openai_model(&self.config.model))
+        {
+            body["temperature"] = json!(self.config.temperature);
+        }
         apply_openai_compatible_thinking_control(&mut body, &self.config);
         body
     }
@@ -1728,12 +1734,49 @@ fn openai_compatible_thinking_control(provider_id: &str) -> Option<ThinkingContr
     }
 }
 
-fn openai_chat_reasoning_effort(model: &str, thinking_enabled: bool) -> Option<&'static str> {
-    let normalized = model
-        .trim()
+fn normalize_openai_model(model: &str) -> String {
+    let normalized = model.trim().to_ascii_lowercase();
+    normalized
         .strip_prefix("openai/")
-        .unwrap_or_else(|| model.trim())
-        .to_ascii_lowercase();
+        .map(str::to_owned)
+        .unwrap_or(normalized)
+}
+
+fn is_openai_gpt6(model: &str) -> bool {
+    model
+        .strip_prefix("gpt-6")
+        .is_some_and(|suffix| suffix.starts_with(['-', '.']))
+}
+
+fn is_openai_model_or_snapshot(model: &str, id: &str) -> bool {
+    model == id
+        || model.strip_prefix(id).is_some_and(|suffix| {
+            let b = suffix.as_bytes();
+            b.len() == 11
+                && b.iter().enumerate().all(|(i, c)| match i {
+                    0 | 5 | 8 => *c == b'-',
+                    _ => c.is_ascii_digit(),
+                })
+        })
+}
+
+fn openai_chat_reasoning_effort(model: &str, thinking_enabled: bool) -> Option<&'static str> {
+    let normalized = normalize_openai_model(model);
+
+    // The supported minimum differs by model. Don't guess a value for new aliases.
+    for (id, minimum) in [
+        ("gpt-6-luna", "none"),
+        ("gpt-6-sol", "none"),
+        ("gpt-6.1-terra", "none"),
+        ("gpt-6-astra", "low"),
+        ("gpt-6.1-sol", "low"),
+        ("gpt-6.2-astra", "low"),
+        ("gpt-6.2-sol", "low"),
+    ] {
+        if is_openai_model_or_snapshot(&normalized, id) {
+            return Some(if thinking_enabled { "medium" } else { minimum });
+        }
+    }
 
     if normalized.starts_with("gpt-5-pro") {
         return Some("high");
@@ -2619,6 +2662,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_luna_polish_uses_compatible_payload_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for stream_expected in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_http_request(&mut stream);
+                let (head, raw) = std::str::from_utf8(&request)
+                    .unwrap()
+                    .split_once("\r\n\r\n")
+                    .unwrap();
+                assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                let payload: Value = serde_json::from_str(raw).unwrap();
+                assert_eq!(payload["model"], "gpt-6-luna");
+                assert_eq!(payload["reasoning_effort"], "none");
+                assert_eq!(payload["stream"], stream_expected);
+                assert!(payload.get("temperature").is_none());
+
+                if stream_expected {
+                    let event = content_event("Polished.");
+                    write_chunked_sse_response(&mut stream, &[&event, b"data: [DONE]\n\n"]);
+                } else {
+                    let response = r#"{"choices":[{"message":{"content":"Validated."}}]}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    ).unwrap();
+                }
+            }
+        });
+        let provider = OpenAICompatibleLLMProvider::new(
+            OpenAICompatibleConfig::new(
+                "openai",
+                "OpenAI",
+                format!("http://{addr}/v1"),
+                "mock-not-a-secret",
+                "gpt-6-luna",
+            )
+            .with_thinking_enabled(false),
+        );
+        let validated = provider
+            .polish(
+                "connection test",
+                PolishMode::Raw,
+                &[],
+                "",
+                &[],
+                ChineseScriptPreference::Auto,
+                OutputLanguagePreference::Auto,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(validated, "Validated.");
+        let deltas = StdMutex::new(String::new());
+        let polished = provider
+            .polish_streaming(
+                "ordinary text",
+                PolishMode::Raw,
+                &[],
+                "",
+                &[],
+                ChineseScriptPreference::Auto,
+                OutputLanguagePreference::Auto,
+                None,
+                &[],
+                |delta| deltas.lock().unwrap().push_str(delta),
+                || false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(polished, "Polished.");
+        assert_eq!(*deltas.lock().unwrap(), "Polished.");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn qa_streaming_handles_multibyte_split_in_http_chunk() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3153,6 +3279,73 @@ mod tests {
             strip_thinking_blocks("<think>未闭合正文"),
             "<think>未闭合正文"
         );
+    }
+
+    #[test]
+    fn openai_gpt6_chat_requests_omit_sampling_and_use_supported_reasoning_efforts() {
+        for (model, off) in [
+            ("gpt-6-luna", "none"),
+            ("gpt-6-sol", "none"),
+            ("gpt-6.1-terra", "none"),
+            ("gpt-6-astra", "low"),
+            ("gpt-6.1-sol", "low"),
+            ("gpt-6.2-astra", "low"),
+            ("gpt-6.2-sol", "low"),
+            (" openai/GPT-6-LUNA-2026-10-01 ", "none"),
+        ] {
+            for thinking in [false, true] {
+                let provider = OpenAICompatibleLLMProvider::new(
+                    OpenAICompatibleConfig::new(
+                        "openai",
+                        "OpenAI",
+                        "https://api.openai.com/v1",
+                        "mock",
+                        model,
+                    )
+                    .with_thinking_enabled(thinking),
+                );
+
+                for stream in [false, true] {
+                    let body = provider
+                        .chat_body(stream, vec![json!({ "role": "user", "content": "test" })]);
+                    assert_eq!(body["stream"], stream);
+                    assert_eq!(
+                        body["reasoning_effort"],
+                        if thinking { "medium" } else { off },
+                        "{model}"
+                    );
+                    for unsupported in ["temperature", "top_p", "logprobs", "top_logprobs"] {
+                        assert!(body.get(unsupported).is_none(), "{model}: {unsupported}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpt6_compatibility_is_scoped_to_openai_and_leaves_unknown_effort_unset() {
+        for (id, model, uses_temperature) in [
+            ("openai", "gpt-6.3-new", false),
+            ("openai", "gpt-6-luna-custom", false),
+            ("openai", "gpt-60-example", true),
+            ("openai", "gpt-4o-mini", true),
+            ("groq", "gpt-6-luna", true),
+        ] {
+            let provider = OpenAICompatibleLLMProvider::new(OpenAICompatibleConfig::new(
+                id,
+                id,
+                "https://example.com/v1",
+                "mock",
+                model,
+            ));
+            let body = provider.chat_body(false, Vec::new());
+            assert_eq!(
+                body.get("temperature").is_some(),
+                uses_temperature,
+                "{id}/{model}"
+            );
+            assert!(body.get("reasoning_effort").is_none(), "{id}/{model}");
+        }
     }
 
     #[test]

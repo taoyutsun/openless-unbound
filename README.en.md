@@ -48,6 +48,11 @@ This fork keeps that foundation and focuses on practical constraints we ran into
 | App identity | `OpenLess` | `OpenLess Unbound`, with a separate data directory |
 | Update path | Official upstream | Independent fork, with upstream attribution preserved |
 
+## v1.3.18-2: OpenAI GPT-6 polishing compatibility
+
+In **Settings → Services → LLM (polishing)**, choose **OpenAI**, use your OpenAI API key with `https://api.openai.com/v1`, and enter `gpt-6-luna`. This version omits the fixed temperature for OpenAI GPT-6 requests, fixing the HTTP 400 that could affect validation and polishing, including streaming.
+Thinking On sends `medium` for recognized GPT-6 models. Off sends `none` for Luna, 6 Sol, and 6.1 Terra, or `low` for Astra, 6.1 Sol, and 6.2 Sol/Astra where reasoning is required. API model access is still required. ASR and Codex OAuth are configured separately.
+
 ## Recent Sync
 
 `v1.3.18-1` selectively integrates upstream OpenLess 1.3.18 stability and workflow improvements that fit the Windows and Unbound mainline:

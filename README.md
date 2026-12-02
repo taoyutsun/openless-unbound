@@ -48,6 +48,11 @@ OpenLess Unbound 是基於 [OpenLess](https://github.com/Open-Less/openless) 的
 | App 身分 | `OpenLess` | `OpenLess Unbound`，獨立資料目錄 |
 | 更新路線 | 官方上游 | fork 獨立維護，保留上游歸屬 |
 
+## v1.3.18-2：OpenAI GPT-6 潤色相容性
+
+在「設定 → 服務 → LLM 模型（潤色）」選 **OpenAI**，使用 OpenAI API 金鑰、`https://api.openai.com/v1` 和 `gpt-6-luna`。本版不再對 OpenAI GPT-6 請求加入固定的 temperature，修正按「驗證」或執行潤色時可能出現的 HTTP 400，也適用於串流。
+「思考」開啟時，已知 GPT-6 模型採用 `medium`；關閉時，Luna、6 Sol 和 6.1 Terra 採用 `none`，需要推理的 Astra、6.1 Sol、6.2 Sol／Astra 則採用 `low`。需有模型的 API 使用權限。此設定與 ASR 模型及 Codex OAuth 分開。
+
 ## 近期同步內容
 
 `v1.3.18-1` 選擇性整合上游 OpenLess 1.3.18 中適合 Windows 與 Unbound 主線的穩定性與工作流程改善：
